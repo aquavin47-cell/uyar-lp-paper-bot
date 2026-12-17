@@ -90,8 +90,31 @@ Cron tick tiap 5 menit:
 crontab -l
 ```
 
-Dashboard mini tidak dibuat (opsional); `node bot.mjs status` cukup.
-Port 8788 (NIXON) dan 8791 (youngpool) tidak dipakai bot ini.
+## Mini app pantau (port 8792)
+
+`miniapp.mjs` adalah dashboard read-only tanpa dependensi: ekuitas/kas,
+tick + scan terakhir (termasuk status GMGN dan reject teratas), posisi
+terbuka, watch breakout, riwayat close (WR/PF/mean dua model), dan
+progres verdict 30 close/14 hari + total stop. Auto-refresh 30 detik,
+mobile-friendly, tidak ada tombol eksekusi/ubah config. Port 8792 —
+8788 milik NIXON, 8791 bekas youngpool, keduanya tidak dipakai.
+
+Pasang di VPS (setelah miniapp.mjs masuk repo):
+
+```bash
+cd /home/ubuntu/uyar-lp-paper-bot
+git pull
+node --check miniapp.mjs && echo OK miniapp.mjs
+pm2 start miniapp.mjs --name uyar-miniapp
+pm2 save
+curl -s http://localhost:8792/ | head -5
+pm2 status
+```
+
+Buka dari HP lewat tunnel/port-forward yang sama seperti mini app
+sebelumnya, arahkan ke port 8792. Bila state.json belum ada, halaman
+menampilkan "Menunggu tick pertama" dan terisi sendiri setelah tick
+pertama bot jalan.
 
 ## Tutup youngpool (dijalankan Mulyo)
 
