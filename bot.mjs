@@ -589,8 +589,22 @@ async function fetchGmgnRank(interval) {
     throw err;
   }
   const data = await res.json();
-  const rank = data?.data?.rank || data?.data || data?.rank;
-  return Array.isArray(rank) ? rank : null;
+  return { rank: extractGmgnRank(data), shape: gmgnShape(data) };
+}
+// Bentuk respons rank GMGN bervariasi: data.rank, data.data.rank
+// (bersarang), rank top-level, atau data langsung array. Hanya array
+// yang diterima; objek data tidak boleh menutupi rank di tempat lain.
+export function extractGmgnRank(body) {
+  const candidates = [body?.data?.rank, body?.data?.data?.rank, body?.rank, body?.data];
+  for (const c of candidates) if (Array.isArray(c)) return c;
+  return null;
+}
+// Bentuk aman untuk diagnosis: nama kunci saja, tanpa nilai/key.
+export function gmgnShape(body) {
+  const keys = (o) => (o && typeof o === "object" && !Array.isArray(o))
+    ? Object.keys(o).slice(0, 12).join(",") : "-";
+  return "top=[" + keys(body) + "] data=[" + keys(body?.data) + "]" +
+    " data.data=[" + keys(body?.data?.data) + "]";
 }
 // Overlay GMGN per mint: holders/top10/rug/smart-money bila field ada.
 // Field tidak diasumsikan: hanya yang terbaca angka yang dipakai.
@@ -672,13 +686,14 @@ async function runTick() {
     for (const [mint, w] of Object.entries(state.watch))
       if (nowMs - w.sinceTs > TA.watchExpiryMinutes * 60000) delete state.watch[mint];
 
-    let gmgnMap = null, gmgnError = null, gmgnRankCount = null;
+    let gmgnMap = null, gmgnError = null, gmgnRankCount = null, gmgnShapeStr = null;
     const gmgnCooldown = state.gmgnCooldownUntil && nowMs < state.gmgnCooldownUntil;
     if (GMGN_API_KEY && !state.entriesStopped && !gmgnCooldown) {
       try {
         // Satu panggilan per tick (interval 1h) untuk overlay
         // holders/top10/rug — hemat leaky bucket GMGN.
-        const rank1 = await fetchGmgnRank("1h");
+        const { rank: rank1, shape } = await fetchGmgnRank("1h");
+        gmgnShapeStr = shape;
         gmgnRankCount = Array.isArray(rank1) ? rank1.length : null;
         gmgnMap = gmgnOverlay(rank1 || []);
         state.gmgnCooldownUntil = null;
@@ -694,8 +709,10 @@ async function runTick() {
     }
     const fmtHM = (ms) => new Date(ms).toTimeString().slice(0, 5);
     scan.gmgnRankCount = gmgnRankCount;
+    scan.gmgnShape = gmgnShapeStr;
     scan.gmgn = !GMGN_API_KEY ? "tanpa-key"
-      : gmgnMap && gmgnRankCount === null ? "aktif:rank-tidak-terbaca"
+      : gmgnMap && gmgnRankCount === null
+        ? "aktif:rank-tidak-terbaca " + (gmgnShapeStr || "")
       : gmgnMap && gmgnRankCount === 0 ? "aktif:rank-kosong"
       : gmgnMap ? "aktif:" + gmgnMap.size + "/" + gmgnRankCount
       : state.gmgnCooldownUntil && nowMs < state.gmgnCooldownUntil
@@ -895,6 +912,15 @@ function runSelfTest() {
       top24h: [mk("0x1"), mk("0x2")], trending: [mk("0x2"), mk("0x3")], baru: [mk("0x4")],
     });
     return pools.length === 4 && counts.top24h === 2 && counts.trending === 2 && counts.baru === 1;
+  });
+  t("extractGmgnRank empat bentuk", () => {
+    const item = { address: "0xabc" };
+    return extractGmgnRank({ data: { rank: [item] } })[0] === item &&
+      extractGmgnRank({ data: { data: { rank: [item] } } })[0] === item &&
+      extractGmgnRank({ data: { code: 0 }, rank: [item] })[0] === item &&
+      extractGmgnRank({ data: [item] })[0] === item &&
+      extractGmgnRank({ data: { foo: 1 } }) === null &&
+      gmgnShape({ code: 0, data: { foo: 1 } }).includes("data=[foo]");
   });
   t("verdictTwoModel pass/fail", () => {
     const mk = (p, s) => ({ pnlUsd: p, pnlSensitivityUsd: s, pnlPct: p / 30, pnlSensitivityPct: s / 30 });
