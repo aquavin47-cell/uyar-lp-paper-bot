@@ -336,6 +336,7 @@ function freshState(nowMs) {
     positions: [], closes: [], watch: {}, lastEntryByPool: {},
     ticks: 0, lastTickAt: null, lastScan: null,
     verdict: null, verdictWrittenAt: null, entriesStopped: false,
+    gmgnCooldownUntil: null,
   };
 }
 function loadState(nowMs) {
@@ -532,7 +533,29 @@ async function fetchGmgnRank(interval) {
     headers: { "X-APIKEY": GMGN_API_KEY, accept: "application/json" },
     signal: AbortSignal.timeout(15000),
   });
-  if (!res.ok) throw new Error("GMGN HTTP " + res.status);
+  if (!res.ok) {
+    // 429 GMGN: leaky bucket per plan; request berulang selama cooldown
+    // memperpanjang ban. Baca reset dari header X-RateLimit-Reset atau
+    // body reset_at; log hanya code/message, tidak pernah key.
+    let code = null, message = null, resetAtMs = null;
+    try {
+      const body = await res.json();
+      code = body?.code ?? body?.error?.code ?? null;
+      message = body?.message ?? body?.error?.message ?? body?.msg ?? null;
+      const ra = body?.reset_at ?? body?.data?.reset_at ?? body?.error?.reset_at;
+      if (ra != null) resetAtMs = Number(ra) > 1e12 ? Number(ra) : Number(ra) * 1000;
+    } catch { /* body bukan JSON */ }
+    const hdr = res.headers.get("x-ratelimit-reset");
+    if (resetAtMs === null && hdr) {
+      const n = Number(hdr);
+      if (Number.isFinite(n) && n > 0) resetAtMs = n > 1e12 ? n : n * 1000;
+      else { const t = Date.parse(hdr); if (Number.isFinite(t)) resetAtMs = t; }
+    }
+    const err = new Error("GMGN HTTP " + res.status +
+      (code ? " " + code : "") + (message ? ": " + String(message).slice(0, 120) : ""));
+    err.status = res.status; err.resetAtMs = resetAtMs;
+    throw err;
+  }
   const data = await res.json();
   const rank = data?.data?.rank || data?.data || data?.rank;
   return Array.isArray(rank) ? rank : null;
@@ -614,13 +637,30 @@ async function runTick() {
       if (nowMs - w.sinceTs > TA.watchExpiryMinutes * 60000) delete state.watch[mint];
 
     let gmgnMap = null, gmgnError = null;
-    if (GMGN_API_KEY && !state.entriesStopped) {
+    const gmgnCooldown = state.gmgnCooldownUntil && nowMs < state.gmgnCooldownUntil;
+    if (GMGN_API_KEY && !state.entriesStopped && !gmgnCooldown) {
       try {
-        const [rank5, rank1] = [await fetchGmgnRank("5m"), await fetchGmgnRank("1h")];
-        gmgnMap = gmgnOverlay([...(rank5 || []), ...(rank1 || [])]);
-      } catch (e) { gmgnError = e.message; }
+        // Satu panggilan per tick (interval 1h) untuk overlay
+        // holders/top10/rug — hemat leaky bucket GMGN.
+        const rank1 = await fetchGmgnRank("1h");
+        gmgnMap = gmgnOverlay(rank1 || []);
+        state.gmgnCooldownUntil = null;
+      } catch (e) {
+        gmgnError = e.message;
+        if (e.status === 429) {
+          // Jangan panggil lagi selama cooldown: request berulang
+          // memperpanjang ban GMGN. Tanpa info reset: default 10 menit.
+          state.gmgnCooldownUntil = e.resetAtMs && e.resetAtMs > nowMs
+            ? e.resetAtMs : nowMs + 10 * 60000;
+        }
+      }
     }
-    scan.gmgn = GMGN_API_KEY ? (gmgnMap ? "aktif:" + gmgnMap.size : "gagal:" + gmgnError) : "tanpa-key";
+    const fmtHM = (ms) => new Date(ms).toTimeString().slice(0, 5);
+    scan.gmgn = !GMGN_API_KEY ? "tanpa-key"
+      : gmgnMap ? "aktif:" + gmgnMap.size
+      : state.gmgnCooldownUntil && nowMs < state.gmgnCooldownUntil
+        ? "cooldown sampai " + fmtHM(state.gmgnCooldownUntil) + (gmgnError ? " (" + gmgnError + ")" : "")
+        : "gagal:" + gmgnError;
     if (!state.entriesStopped && !discoveryError) {
       const passing = [];
       for (const cand of byPool.values()) {

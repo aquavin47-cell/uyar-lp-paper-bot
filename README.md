@@ -142,7 +142,7 @@ Bot mendukung `GMGN_API_KEY` dari file `.env` di folder bot (atau
 environment). Bila ada, screening ditambah overlay GMGN OpenAPI resmi
 (`https://openapi.gmgn.ai/v1/market/rank`, header `X-APIKEY`, query
 `timestamp` + `client_id` UUID tiap request, `chain=robinhood`,
-interval 5m dan 1h): token yang cocok mint-nya kena gate tambahan
+interval 1h saja, satu panggilan per tick untuk hemat rate limit): token yang cocok mint-nya kena gate tambahan
 top10 >40% tolak, rug ratio >0,3 tolak, holders <300 tolak, bila field
 itu tersedia di respons. Endpoint terprobe hidup 17 Des 2026 (401 tanpa
 key); dukungan chain Robinhood dilaporkan dokumentasi/skill GMGN, tapi
@@ -150,6 +150,17 @@ belum terverifikasi dengan key asli — bila API menolak chain atau error,
 bot mencatat `gmgn: gagal:...` di log scan dan tetap jalan dengan
 GeckoTerminal saja. Tanpa key: `gmgn: tanpa-key`, screening
 GeckoTerminal penuh.
+
+Rate limit GMGN memakai leaky bucket per plan (Free 5/5, Plus 20/20,
+Pro 50/50). Tick pertama di VPS 17 Des 2026 kena HTTP 429. Penanganan:
+bot hanya memanggil GMGN sekali per tick; bila kena 429
+(`RATE_LIMIT_EXCEEDED`/`RATE_LIMIT_BANNED`), bot membaca
+`X-RateLimit-Reset`/`reset_at`, menyimpan `gmgnCooldownUntil` di state,
+dan tidak memanggil GMGN sama sekali selama cooldown — request berulang
+selama cooldown memperpanjang ban 5 detik tiap kali sampai 5 menit.
+Tanpa info reset, cooldown default 10 menit. Status scan tampil
+`gmgn: cooldown sampai HH:MM` beserta code/message error (tanpa key).
+Setelah cooldown lewat, tick berikutnya mencoba lagi otomatis.
 
 Cara mengisi di VPS (key hanya di VPS, jangan lewat chat/GitHub):
 
