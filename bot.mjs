@@ -500,6 +500,38 @@ async function fetchV4Pools(pages = 3) {
   }
   return out;
 }
+// Discovery gabungan: top volume 24j saja didominasi pool wash lama,
+// sedangkan play sumber mulai dari trending/hot 5m-15m. Trending dan
+// new pools jaringan digabung (screening tetap menolak bukan-v4),
+// dedup per alamat pool. Kegagalan satu sumber tidak mematikan tick.
+export function mergeDiscovery(lists) {
+  const byAddr = new Map();
+  const counts = {};
+  for (const [source, list] of Object.entries(lists || {})) {
+    counts[source] = Array.isArray(list) ? list.length : 0;
+    for (const raw of list || []) {
+      const addr = raw?.attributes?.address;
+      if (addr && !byAddr.has(addr)) byAddr.set(addr, raw);
+    }
+  }
+  return { pools: [...byAddr.values()], counts };
+}
+async function fetchDiscoveryPools() {
+  const lists = {};
+  const errors = [];
+  try { lists.top24h = await fetchV4Pools(5); }
+  catch (e) { errors.push("top24h:" + e.message); }
+  for (const [source, path] of [["trending", "trending_pools"], ["baru", "new_pools"]]) {
+    try {
+      await sleep(2200);
+      const data = await fetchJson(GECKO_BASE + "/networks/" + NETWORK + "/" + path + "?page=1");
+      lists[source] = Array.isArray(data.data) ? data.data : [];
+    } catch (e) { errors.push(source + ":" + e.message); }
+  }
+  const { pools, counts } = mergeDiscovery(lists);
+  if (pools.length === 0 && errors.length) throw new Error(errors.join("; "));
+  return { pools, counts, errors };
+}
 async function fetchPool(pool) {
   try {
     const data = await fetchJson(GECKO_BASE + "/networks/" + NETWORK + "/pools/" + pool);
@@ -592,9 +624,12 @@ async function runTick() {
     const state = loadState(nowMs);
     state.ticks += 1; state.lastTickAt = nowMs;
     const events = [];
-    let rawPools = [], discoveryError = null;
-    try { rawPools = await fetchV4Pools(5); }
-    catch (e) { discoveryError = e.message; }
+    let rawPools = [], discoveryError = null, discoveryCounts = null, discoveryPartial = null;
+    try {
+      const disc = await fetchDiscoveryPools();
+      rawPools = disc.pools; discoveryCounts = disc.counts;
+      if (disc.errors.length) discoveryPartial = disc.errors.join("; ");
+    } catch (e) { discoveryError = e.message; }
     const byPool = new Map();
     for (const raw of rawPools) {
       const c = normalizePool(raw);
@@ -630,19 +665,21 @@ async function runTick() {
     }
 
     // --- scan entry ---
-    const scan = { v4Pools: rawPools.length, screened: 0, passedScreening: 0,
+    const scan = { v4Pools: rawPools.length, discovery: discoveryCounts,
+      discoveryPartial, screened: 0, passedScreening: 0,
       taChecked: 0, watching: 0, opened: 0, rejected: {} };
     const reject = (r) => { scan.rejected[r] = (scan.rejected[r] || 0) + 1; };
     for (const [mint, w] of Object.entries(state.watch))
       if (nowMs - w.sinceTs > TA.watchExpiryMinutes * 60000) delete state.watch[mint];
 
-    let gmgnMap = null, gmgnError = null;
+    let gmgnMap = null, gmgnError = null, gmgnRankCount = null;
     const gmgnCooldown = state.gmgnCooldownUntil && nowMs < state.gmgnCooldownUntil;
     if (GMGN_API_KEY && !state.entriesStopped && !gmgnCooldown) {
       try {
         // Satu panggilan per tick (interval 1h) untuk overlay
         // holders/top10/rug — hemat leaky bucket GMGN.
         const rank1 = await fetchGmgnRank("1h");
+        gmgnRankCount = Array.isArray(rank1) ? rank1.length : null;
         gmgnMap = gmgnOverlay(rank1 || []);
         state.gmgnCooldownUntil = null;
       } catch (e) {
@@ -656,8 +693,11 @@ async function runTick() {
       }
     }
     const fmtHM = (ms) => new Date(ms).toTimeString().slice(0, 5);
+    scan.gmgnRankCount = gmgnRankCount;
     scan.gmgn = !GMGN_API_KEY ? "tanpa-key"
-      : gmgnMap ? "aktif:" + gmgnMap.size
+      : gmgnMap && gmgnRankCount === null ? "aktif:rank-tidak-terbaca"
+      : gmgnMap && gmgnRankCount === 0 ? "aktif:rank-kosong"
+      : gmgnMap ? "aktif:" + gmgnMap.size + "/" + gmgnRankCount
       : state.gmgnCooldownUntil && nowMs < state.gmgnCooldownUntil
         ? "cooldown sampai " + fmtHM(state.gmgnCooldownUntil) + (gmgnError ? " (" + gmgnError + ")" : "")
         : "gagal:" + gmgnError;
@@ -849,6 +889,13 @@ function runSelfTest() {
       accrueFee(pos, 110, 10000, 100000, NOW + 10 * 60000) === 0;
   });
   t("feeTier liar vs tenang", () => feeTierFor(10) === FM.wildTierPct && feeTierFor(2) === FM.calmTierPct);
+  t("mergeDiscovery dedup + counts", () => {
+    const mk = (a) => ({ attributes: { address: a } });
+    const { pools, counts } = mergeDiscovery({
+      top24h: [mk("0x1"), mk("0x2")], trending: [mk("0x2"), mk("0x3")], baru: [mk("0x4")],
+    });
+    return pools.length === 4 && counts.top24h === 2 && counts.trending === 2 && counts.baru === 1;
+  });
   t("verdictTwoModel pass/fail", () => {
     const mk = (p, s) => ({ pnlUsd: p, pnlSensitivityUsd: s, pnlPct: p / 30, pnlSensitivityPct: s / 30 });
     const good = Array.from({ length: 20 }, () => mk(1, 0.6)); good.push(mk(-2, -2.2));
